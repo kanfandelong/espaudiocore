@@ -28,7 +28,7 @@ option(ESPAUDIOCORE_ENABLE_OPUS    "Enable Opus (libopus + opusfile)" ON)
 option(ESPAUDIOCORE_ENABLE_WAVPACK "Enable WavPack (libwavpack)"     ON)
 option(ESPAUDIOCORE_BUILD_TOOLS    "Build the eac_play command line tool" ON)
 option(ESPAUDIOCORE_BUILD_TESTS    "Build the small self-test programs"   OFF)
-option(ESPAUDIOCORE_FLAC_ARM_NEON   "Use ARM NEON LPC restore kernels in libFLAC" ON)
+option(ESPAUDIOCORE_FLAC_ARM_NEON   "Use ARM NEON LPC restore kernels in libFLAC (slower on Cortex-A7)" OFF)
 
 if(ESPAUDIOCORE_ENABLE_M4A AND NOT ESPAUDIOCORE_ENABLE_AAC)
     message(FATAL_ERROR "M4A requires the AAC decoder; enable ESPAUDIOCORE_ENABLE_AAC or disable M4A")

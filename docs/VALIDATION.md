@@ -225,7 +225,7 @@ python3 tests/gen_cover_assets.py tests/assets          # 需要 mutagen
 `FLAC__lpc_restore_signal()` / `_wide()` 在 1.5.0 里仍是纯 C（`stream_decoder.c`
 只调用 C 版本）。因此本分支新增 `lib/libflac/lpc_intrin_neon_restore.c`，按
 `lpc_intrin_xtensa.c` 的桥接约定实现解码端 NEON 内核，并用 CMake 选项
-`ESPAUDIOCORE_FLAC_ARM_NEON`（默认 ON，仅 arm 目标）接入。
+`ESPAUDIOCORE_FLAC_ARM_NEON`（**默认 OFF**，仅 arm 目标）接入。
 
 **算法**：每次产出 4 个输出。已知样本（tap `j >= k`）用矢量累加（lane k 的
 前 3 个 tap 用掩码排除块内未计算的输出）；块内三角依赖再用 3 个标量点积解开。
@@ -243,18 +243,49 @@ python3 tests/gen_cover_assets.py tests/assets          # 需要 mutagen
 | hook 是否进入解码路径 | `lpc.c.o` 中存在 `R_ARM_THM_CALL` 到两个内核 |
 | x86_64 主机构建 | NEON 文件编译为空，FLAC PCM 仍与 ffmpeg 逐字节一致 |
 
-**性能**：WSL/QEMU 不能反映 Cortex-A7 的真实速度，需在板端实测。LPC restore
-约占 FLAC 解码时间 30-35%（见第 9 节的 profile），预计该部分 1.3-2×、整机
-5-15%。板端对比：
+### 10.1 RK3506 实测（2026-12-03，192.168.101.12）
+
+板卡：RK3506J，3×Cortex-A7 @1.2 GHz（`neon vfpv4`），Linux 6.1.118；
+`taskset -c 2`，两种构建交替各 7 次，取稳定后的中位数；解码 149.12 s 音乐到
+`/dev/null`（`--raw-out /dev/null`，纯解码，无 ALSA 节流）。
+
+**整文件解码**（real 秒，越小越好）：
+
+| 文件 | C（默认） | NEON | 结论 |
+|---|---|---|---|
+| `long.flac` 16-bit | **1.955 s**（76× 实时） | 2.253 s（66×） | NEON 慢 15% |
+| `long24.flac` 24-bit | **2.278 s** | 2.595 s | NEON 慢 14% |
+
+**LPC restore 微基准**（`FLAC__lpc_restore_signal`，BLOCK=4096，µs/call）：
+
+| order | 32-bit C | 32-bit NEON | 64-bit C | 64-bit NEON |
+|---|---|---|---|---|
+| 4 | **29.8** | 115.1 (3.9×慢) | **54.6** | 150.4 (2.8×慢) |
+| 8 | **91.9** | 150.0 (1.6×慢) | **119.6** | 189.9 (1.6×慢) |
+| 12 | **151.4** | 181.5 (1.2×慢) | **180.2** | 229.5 (1.3×慢) |
+| 16 | 221.7 | **213.1** (1.04×快) | **252.6** | 264.8 (1.05×慢) |
+| 32 | 429.7 | **339.7** (1.27×快) | 460.5 | **406.6** (1.13×快) |
+
+**结论**：Cortex-A7 的 NEON 只有 64-bit 数据通路，而 FLAC 常用 LPC 阶数
+（4–12）的标量 C 已经由 GCC 完全展开、可双发射；NEON 内核的矢量装载/广播/
+归约开销在这些阶数上占主导，只有 order≥16（32-bit）/ order≥32（wide）才反超。
+FLAC 编码器选出的阶数绝大多数 ≤12，所以整机解码反而慢 14–15%。
+
+因此该内核**默认关闭**，仅作为 A53/A55 等 128-bit NEON 核的实验选项；板端
+复测方法：
 
 ```bash
-./scripts/build.sh --cross                      # 默认开启
-cmake -S src -B build-arm-off -DCMAKE_TOOLCHAIN_FILE=src/cmake/toolchain-rk3506.cmake \
-      -DCMAKE_BUILD_TYPE=Release -DESPAUDIOCORE_FLAC_ARM_NEON=OFF
-cmake --build build-arm-off -j
-# 同一文件、同一设备各跑 3 次取平均：
-time ./eac_play /path/24bit.flac --device null -q
+# 仅板端 A/B：
+cmake -S src -B build-arm-neon -DCMAKE_TOOLCHAIN_FILE=src/cmake/toolchain-rk3506.cmake \
+      -DCMAKE_BUILD_TYPE=Release -DESPAUDIOCORE_FLAC_ARM_NEON=ON
+cmake --build build-arm-neon -j
+# 两种构建各跑 3 次：
+taskset -c 2 ./eac_play /path/24bit.flac --raw-out /dev/null --bits 24 -q
 ```
+
+正确性：板端两种构建的 PCM md5 与 x86 ffmpeg 参考完全一致
+（`long.flac` = `78e1ecac…`，`long24.flac` = `9b7847ae…`）。
+
 
 若板上无收益，或目标 CPU 无 NEON（ARMv6 等），用
 `-DESPAUDIOCORE_FLAC_ARM_NEON=OFF` 关闭。

@@ -62,13 +62,14 @@ Decoder selection:
 cmake -S . -B build -DESPAUDIOCORE_ENABLE_OPUS=OFF -DESPAUDIOCORE_ENABLE_WAVPACK=OFF
 ```
 
-On ARM the libFLAC decoder's LPC restore uses NEON kernels by default
-(`lib/libflac/lpc_intrin_neon_restore.c`, compiled only when
-`CMAKE_SYSTEM_PROCESSOR` is arm; the CPU must have NEON, e.g. Cortex-A7/A9/A15).
-Disable with:
+On ARM there is an optional NEON LPC restore kernel for the libFLAC decoder
+(`lib/libflac/lpc_intrin_neon_restore.c`). It is **off by default**: measured
+14-15% slower than plain C on RK3506 (Cortex-A7, see docs/VALIDATION.md §10);
+only subframes with order >= 16 benefit. Enable it on 128-bit NEON cores
+(A53/A55):
 
 ```bash
-cmake -S . -B build -DESPAUDIOCORE_FLAC_ARM_NEON=OFF
+cmake -S . -B build -DESPAUDIOCORE_FLAC_ARM_NEON=ON
 ```
 
 ---
