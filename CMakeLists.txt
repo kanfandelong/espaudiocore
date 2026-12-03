@@ -28,6 +28,7 @@ option(ESPAUDIOCORE_ENABLE_OPUS    "Enable Opus (libopus + opusfile)" ON)
 option(ESPAUDIOCORE_ENABLE_WAVPACK "Enable WavPack (libwavpack)"     ON)
 option(ESPAUDIOCORE_BUILD_TOOLS    "Build the eac_play command line tool" ON)
 option(ESPAUDIOCORE_BUILD_TESTS    "Build the small self-test programs"   OFF)
+option(ESPAUDIOCORE_FLAC_ARM_NEON   "Use ARM NEON LPC restore kernels in libFLAC" ON)
 
 if(ESPAUDIOCORE_ENABLE_M4A AND NOT ESPAUDIOCORE_ENABLE_AAC)
     message(FATAL_ERROR "M4A requires the AAC decoder; enable ESPAUDIOCORE_ENABLE_AAC or disable M4A")
@@ -144,6 +145,7 @@ if(ESPAUDIOCORE_ENABLE_FLAC)
         "lib/libflac/float.c"
         "lib/libflac/format.c"
         "lib/libflac/lpc.c"
+        "lib/libflac/lpc_intrin_neon_restore.c"
         "lib/libflac/md5.c"
         "lib/libflac/memory.c"
         "lib/libflac/stream_decoder.c"
@@ -343,6 +345,18 @@ target_compile_options(eac PRIVATE
 # Vendored code is old and noisy: no warnings, keep the portable C paths.
 if(tp_srcs)
     set_source_files_properties(${tp_srcs} PROPERTIES COMPILE_OPTIONS "-w")
+endif()
+
+# libFLAC 1.5.0 only has NEON code for the encoder; the decoder-side LPC
+# restore kernels in lpc_intrin_neon_restore.c are enabled for ARM targets.
+# (-mfpu=neon-vfpv4 is per-source: it must not change the FPU of the rest of
+#  the library or the hard-float ABI stays the same, only the ISA widens.)
+if(ESPAUDIOCORE_ENABLE_FLAC AND ESPAUDIOCORE_FLAC_ARM_NEON AND
+   CMAKE_SYSTEM_PROCESSOR MATCHES "^arm")
+    target_compile_definitions(eac PRIVATE FLAC__ARM_NEON_RESTORE=1)
+    set_source_files_properties(lib/libflac/lpc_intrin_neon_restore.c
+        PROPERTIES COMPILE_OPTIONS "-w;-mfpu=neon-vfpv4")
+    message(STATUS "espaudiocore: libFLAC ARM NEON LPC restore enabled")
 endif()
 
 # avpack headers use C-style implicit conversions.

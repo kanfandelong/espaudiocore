@@ -214,3 +214,48 @@ ffmpeg 8.1 生成音频、mutagen 写入标签（`tests/gen_cover_assets.py`）�
 python3 tests/gen_cover_assets.py tests/assets          # 需要 mutagen
 ./tests/cover_check.sh ~/espaudiocore-linux/build-host/meta_dump tests/assets
 ```
+
+---
+
+## 10. ARM NEON 解码端 LPC restore（libFLAC）
+
+**背景**：libFLAC 1.5.0 的 `lpc_intrin_neon.c` 只有编码端代码
+（`FLAC__lpc_compute_autocorrelation_intrin_neon_lag_*`、
+`FLAC__lpc_compute_residual_from_qlp_coefficients*_intrin_neon`），解码端热路径
+`FLAC__lpc_restore_signal()` / `_wide()` 在 1.5.0 里仍是纯 C（`stream_decoder.c`
+只调用 C 版本）。因此本分支新增 `lib/libflac/lpc_intrin_neon_restore.c`，按
+`lpc_intrin_xtensa.c` 的桥接约定实现解码端 NEON 内核，并用 CMake 选项
+`ESPAUDIOCORE_FLAC_ARM_NEON`（默认 ON，仅 arm 目标）接入。
+
+**算法**：每次产出 4 个输出。已知样本（tap `j >= k`）用矢量累加（lane k 的
+前 3 个 tap 用掩码排除块内未计算的输出）；块内三角依赖再用 3 个标量点积解开。
+32-bit 路径用 2 条累加链、64-bit（wide）路径用 4 条累加链以掩盖 VMLA/VMLAL
+延迟；`data_len % 4` 的尾部走标量。文件单独用 `-mfpu=neon-vfpv4` 编译，其余
+代码 FPU 不变（保持 hard-float ABI）。
+
+**验证**（WSL2 x86_64 + `qemu-arm-static`，ARMv7 NEON）：
+
+| 测试 | 结果 |
+|---|---|
+| 随机内核测试：order 1..32 × q 0..31 × len 1..64 × 32/64-bit | 124,928 例，0 失败（len<4 的 6144 例按设计交回 C） |
+| 经 libFLAC hook 的函数级测试 | 0 失败 |
+| `t.flac`(16-bit)、`t24.flac`(24-bit)、`long.flac`(149 s 16-bit)、`long24.flac`(149 s 24-bit) | NEON 与 C 输出**逐字节一致**，且都等于 ffmpeg 参考 |
+| hook 是否进入解码路径 | `lpc.c.o` 中存在 `R_ARM_THM_CALL` 到两个内核 |
+| x86_64 主机构建 | NEON 文件编译为空，FLAC PCM 仍与 ffmpeg 逐字节一致 |
+
+**性能**：WSL/QEMU 不能反映 Cortex-A7 的真实速度，需在板端实测。LPC restore
+约占 FLAC 解码时间 30-35%（见第 9 节的 profile），预计该部分 1.3-2×、整机
+5-15%。板端对比：
+
+```bash
+./scripts/build.sh --cross                      # 默认开启
+cmake -S src -B build-arm-off -DCMAKE_TOOLCHAIN_FILE=src/cmake/toolchain-rk3506.cmake \
+      -DCMAKE_BUILD_TYPE=Release -DESPAUDIOCORE_FLAC_ARM_NEON=OFF
+cmake --build build-arm-off -j
+# 同一文件、同一设备各跑 3 次取平均：
+time ./eac_play /path/24bit.flac --device null -q
+```
+
+若板上无收益，或目标 CPU 无 NEON（ARMv6 等），用
+`-DESPAUDIOCORE_FLAC_ARM_NEON=OFF` 关闭。
+

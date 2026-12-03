@@ -62,6 +62,15 @@ Decoder selection:
 cmake -S . -B build -DESPAUDIOCORE_ENABLE_OPUS=OFF -DESPAUDIOCORE_ENABLE_WAVPACK=OFF
 ```
 
+On ARM the libFLAC decoder's LPC restore uses NEON kernels by default
+(`lib/libflac/lpc_intrin_neon_restore.c`, compiled only when
+`CMAKE_SYSTEM_PROCESSOR` is arm; the CPU must have NEON, e.g. Cortex-A7/A9/A15).
+Disable with:
+
+```bash
+cmake -S . -B build -DESPAUDIOCORE_FLAC_ARM_NEON=OFF
+```
+
 ---
 
 ## Quick start
@@ -136,6 +145,7 @@ Callbacks run on the decoder thread and must not block or call `stop()`.
 | `eac_selftest`: pause freeze, resume, seek, EOS, stop | pass |
 | Cover art / tags: WAV (`id3` + `LIST/INFO`), FLAC, Ogg Vorbis, Opus | pictures and text parsed; bad base64 skipped |
 | PCM of tagged files vs untagged originals (16/24-bit) | **bit-identical** |
+| ARM NEON decoder-side LPC restore (FLAC, qemu-arm-static) | 124,928 randomised kernel cases + 16/24-bit long files bit-exact; board benchmark pending |
 
 ```bash
 # <build-dir>: build-host from scripts/build.sh, or build from a manual cmake build

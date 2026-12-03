@@ -53,6 +53,17 @@ extern int flac_lpc_restore_signal_wide_esp32s3(const FLAC__int32*, uint32_t,
                                                  int, FLAC__int32*);
 #endif
 
+/* ARM NEON decoder-side restore (lib/libflac/lpc_intrin_neon_restore.c). */
+#if defined(FLAC__ARM_NEON_RESTORE)
+extern int flac_lpc_restore_signal_neon(const FLAC__int32*, uint32_t,
+                                        const FLAC__int32*, uint32_t,
+                                        int, FLAC__int32*);
+extern int flac_lpc_restore_signal_wide_neon(const FLAC__int32*, uint32_t,
+                                             const FLAC__int32*, uint32_t,
+                                             int, FLAC__int32*);
+#endif
+
+
 
 #if !defined(NDEBUG) || defined FLAC__OVERFLOW_DETECT || defined FLAC__OVERFLOW_DETECT_VERBOSE
 #include <stdio.h>
@@ -1276,6 +1287,12 @@ void FLAC__lpc_restore_signal(const FLAC__int32 *flac_restrict residual, uint32_
         return;
     }
 #endif
+#if defined(FLAC__ARM_NEON_RESTORE)
+    if (flac_lpc_restore_signal_neon(residual, data_len, qlp_coeff,
+                                     order, lp_quantization, data)) {
+        return;
+    }
+#endif
 	int i;
 	FLAC__int32 sum;
 
@@ -1589,6 +1606,12 @@ void FLAC__lpc_restore_signal_wide(const FLAC__int32 *flac_restrict residual, ui
 #if defined(ESP_PLATFORM) && defined(CONFIG_IDF_TARGET_ESP32S3) && defined(EN_ESP_ASM)
     if (flac_lpc_restore_signal_wide_esp32s3(residual, data_len, qlp_coeff,
                                              order, lp_quantization, data)) {
+        return;
+    }
+#endif
+#if defined(FLAC__ARM_NEON_RESTORE)
+    if (flac_lpc_restore_signal_wide_neon(residual, data_len, qlp_coeff,
+                                          order, lp_quantization, data)) {
         return;
     }
 #endif

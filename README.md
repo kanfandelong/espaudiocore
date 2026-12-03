@@ -87,6 +87,14 @@ cmake --build build -j
 cmake -S . -B build -DESPAUDIOCORE_ENABLE_WAVPACK=OFF -DESPAUDIOCORE_ENABLE_OPUS=OFF
 ```
 
+ARM 上 libFLAC 解码端的 LPC restore 默认启用 NEON 内核（`lib/libflac/lpc_intrin_neon_restore.c`，
+仅当 `CMAKE_SYSTEM_PROCESSOR` 为 arm 时编译，需要 CPU 支持 NEON，如 Cortex-A7/A9/A15）。
+不需要或目标 CPU 无 NEON 时关闭：
+
+```bash
+cmake -S . -B build -DESPAUDIOCORE_FLAC_ARM_NEON=OFF
+```
+
 ### 3.3 ARMv7 交叉编译
 
 ```bash
@@ -230,6 +238,7 @@ ringbuf 源是纯顺序流：**不支持 seek**，必须显式给出格式；`ge
 | `eac_selftest`：pause 冻结 / resume / seek 1500 ms / EOS / stop | 通过 |
 | 封面/标签：WAV（`id3` + `LIST/INFO`）、FLAC、Ogg Vorbis、Opus | 全部解析出封面/文本，坏 base64 被跳过 |
 | 带标签文件的 PCM vs 无标签原文件（16/24-bit） | **逐字节一致** |
+| ARM NEON 解码端 LPC restore（FLAC，qemu-arm-static） | 随机内核 124,928 例 + 16/24-bit 长文件全部位精确；板端性能待测 |
 
 详细数据（真实文件、性能、seek 矩阵、sanitizer、封面/标签）见
 [`docs/VALIDATION.md`](docs/VALIDATION.md)。
