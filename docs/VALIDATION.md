@@ -290,3 +290,39 @@ taskset -c 2 ./eac_play /path/24bit.flac --raw-out /dev/null --bits 24 -q
 若板上无收益，或目标 CPU 无 NEON（ARMv6 等），用
 `-DESPAUDIOCORE_FLAC_ARM_NEON=OFF` 关闭。
 
+---
+
+## 11. libopus ARM NEON 实验（RK3506）
+
+**上游情况**（libopus 1.3.1，与 vendored 版本一致；1.5.2/1.6.1 相同）：
+in-tree 的 ARM NEON 只有 celt 的 `celt_inner_prod`/`dual_inner_prod`/
+`xcorr_kernel`（intrinsics）和 silk 的 `biquad_alt`/`LPC_inv_pred_gain`/
+`NSQ`（intrinsics，后两者偏编码端）。**FFT/MDCT 的 NEON 只存在于 NE10 外部库**
+（`HAVE_ARM_NE10`，`celt/arm/celt_fft_ne10.c`），而 FFT+MDCT 占 Opus 解码
+约 28%，`decode_pulses` 另占 15%——这些都没有 in-tree NEON。
+
+**本次集成**：从 libopus 1.3.1 取 `celt/arm/{celt_neon_intr.c,
+pitch_neon_intr.c,armcpu.h,pitch_arm.h}` 与 `silk/arm/*`、`silk/fixed/arm/*`
+的 NEON intrinsics；用 `OPUS_ARM_MAY_HAVE_NEON_INTR` +
+`OPUS_ARM_PRESUME_NEON_INTR` 在编译期绑定（无 RTCD），NEON 文件单独
+`-mfpu=neon-vfpv4`。CMake 选项 `ESPAUDIOCORE_OPUS_ARM_NEON`（**默认 OFF**）。
+注意这些 vendored 文件需要把 `#include "config.h"` 改成相对路径
+（`../../config.h`），否则会命中 include 路径里更早的 `libflac/config.h`。
+
+**板端 A/B**（RK3506J，`taskset -c 2`，交替 7 次中位数；`long.opus` 239.8 s
+解码到 `/dev/null`）：
+
+| 构建 | real | user | sys |
+|---|---|---|---|
+| 默认（C） | 5.159 s | 4.398 s | 0.56 s |
+| libopus NEON | **5.123 s** | **4.301 s** | 0.60 s |
+
+即墙钟 +0.7%、用户态 CPU +2.3%。输出与默认构建**逐位一致**
+（md5 `d518c43f…`）。
+
+**结论**：收益接近噪声，原因是热点（FFT/MDCT/decode_pulses）没有可用的
+in-tree NEON；要明显提速只能引入 NE10 或自写 FFT/MDCT NEON，而 Cortex-A7
+的 64-bit NEON 通路收益有限（参见第 10 节 FLAC 的结果）。因此该选项保持
+默认关闭，仅作为其他 ARM 核的实验开关。
+
+

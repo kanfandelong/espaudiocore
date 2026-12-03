@@ -29,6 +29,7 @@ option(ESPAUDIOCORE_ENABLE_WAVPACK "Enable WavPack (libwavpack)"     ON)
 option(ESPAUDIOCORE_BUILD_TOOLS    "Build the eac_play command line tool" ON)
 option(ESPAUDIOCORE_BUILD_TESTS    "Build the small self-test programs"   OFF)
 option(ESPAUDIOCORE_FLAC_ARM_NEON   "Use ARM NEON LPC restore kernels in libFLAC (slower on Cortex-A7)" OFF)
+option(ESPAUDIOCORE_OPUS_ARM_NEON   "Use ARM NEON inner-product kernels in libopus (experimental)" OFF)
 
 if(ESPAUDIOCORE_ENABLE_M4A AND NOT ESPAUDIOCORE_ENABLE_AAC)
     message(FATAL_ERROR "M4A requires the AAC decoder; enable ESPAUDIOCORE_ENABLE_AAC or disable M4A")
@@ -284,6 +285,22 @@ if(ESPAUDIOCORE_ENABLE_OPUS)
         "lib/opusfile/stream.c"
     )
     list(APPEND tp_incs "lib/opusfile")
+
+    # Optional ARM NEON kernels for libopus (inner products / xcorr kernel).
+    # Decoder-side benefit is limited: the FFT/MDCT NEON paths in libopus are
+    # NE10-only and not vendored here.
+    if(ESPAUDIOCORE_OPUS_ARM_NEON AND CMAKE_SYSTEM_PROCESSOR MATCHES "^arm")
+        list(APPEND tp_srcs
+            "lib/libopus/celt/arm/celt_neon_intr.c"
+            "lib/libopus/celt/arm/pitch_neon_intr.c"
+            "lib/libopus/silk/arm/biquad_alt_neon_intr.c"
+            "lib/libopus/silk/arm/LPC_inv_pred_gain_neon_intr.c"
+            "lib/libopus/silk/arm/NSQ_del_dec_neon_intr.c"
+            "lib/libopus/silk/fixed/arm/warped_autocorrelation_FIX_neon_intr.c"
+        )
+        list(APPEND tp_incs "lib/libopus/celt/arm" "lib/libopus/celt" "lib/libopus/silk"
+            "lib/libopus/silk/fixed")
+    endif()
 endif()
 
 if(ESPAUDIOCORE_ENABLE_WAVPACK)
@@ -357,6 +374,22 @@ if(ESPAUDIOCORE_ENABLE_FLAC AND ESPAUDIOCORE_FLAC_ARM_NEON AND
     set_source_files_properties(lib/libflac/lpc_intrin_neon_restore.c
         PROPERTIES COMPILE_OPTIONS "-w;-mfpu=neon-vfpv4")
     message(STATUS "espaudiocore: libFLAC ARM NEON LPC restore enabled")
+endif()
+
+# libopus ARM NEON intrinsics (celt_inner_prod / dual_inner_prod / xcorr).
+if(ESPAUDIOCORE_ENABLE_OPUS AND ESPAUDIOCORE_OPUS_ARM_NEON AND
+   CMAKE_SYSTEM_PROCESSOR MATCHES "^arm")
+    target_compile_definitions(eac PRIVATE
+        OPUS_ARM_MAY_HAVE_NEON_INTR=1 OPUS_ARM_PRESUME_NEON_INTR=1 VAR_ARRAYS=1)
+    set_source_files_properties(
+        lib/libopus/celt/arm/celt_neon_intr.c
+        lib/libopus/celt/arm/pitch_neon_intr.c
+        lib/libopus/silk/arm/biquad_alt_neon_intr.c
+        lib/libopus/silk/arm/LPC_inv_pred_gain_neon_intr.c
+        lib/libopus/silk/arm/NSQ_del_dec_neon_intr.c
+        lib/libopus/silk/fixed/arm/warped_autocorrelation_FIX_neon_intr.c
+        PROPERTIES COMPILE_OPTIONS "-w;-mfpu=neon-vfpv4")
+    message(STATUS "espaudiocore: libopus ARM NEON kernels enabled")
 endif()
 
 # avpack headers use C-style implicit conversions.

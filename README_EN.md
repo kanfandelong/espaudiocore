@@ -72,6 +72,15 @@ only subframes with order >= 16 benefit. Enable it on 128-bit NEON cores
 cmake -S . -B build -DESPAUDIOCORE_FLAC_ARM_NEON=ON
 ```
 
+libopus has a similar optional ARM NEON switch (inner product / xcorr / silk
+intrinsics; FFT/MDCT are NE10-only in libopus and not vendored). On RK3506 the
+output is bit-exact and the gain is +0.7% wall / +2.3% CPU (see
+docs/VALIDATION.md §11); off by default:
+
+```bash
+cmake -S . -B build -DESPAUDIOCORE_OPUS_ARM_NEON=ON
+```
+
 ---
 
 ## Quick start

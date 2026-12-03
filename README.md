@@ -96,6 +96,14 @@ ARM 上 libFLAC 解码端另有一个可选的 LPC restore NEON 内核
 cmake -S . -B build -DESPAUDIOCORE_FLAC_ARM_NEON=ON
 ```
 
+libopus 也有一个可选的 ARM NEON 开关（inner product / xcorr / silk 的
+intrinsics；FFT/MDCT 在 libopus 里只有 NE10 路径，未包含）。RK3506 实测输出
+逐位一致、墙钟 +0.7%、CPU +2.3%（见 `docs/VALIDATION.md` 第 11 节），默认关闭：
+
+```bash
+cmake -S . -B build -DESPAUDIOCORE_OPUS_ARM_NEON=ON
+```
+
 ### 3.3 ARMv7 交叉编译
 
 ```bash
@@ -240,6 +248,7 @@ ringbuf 源是纯顺序流：**不支持 seek**，必须显式给出格式；`ge
 | 封面/标签：WAV（`id3` + `LIST/INFO`）、FLAC、Ogg Vorbis、Opus | 全部解析出封面/文本，坏 base64 被跳过 |
 | 带标签文件的 PCM vs 无标签原文件（16/24-bit） | **逐字节一致** |
 | ARM NEON 解码端 LPC restore（FLAC，qemu 位精确） | 正确性通过；RK3506 实测慢 14–15%，已改为默认关闭 |
+| libopus ARM NEON（inner product/xcorr，板端 A/B） | 输出逐位一致；RK3506 墙钟 +0.7%、CPU +2.3%，默认关闭 |
 
 详细数据（真实文件、性能、seek 矩阵、sanitizer、封面/标签）见
 [`docs/VALIDATION.md`](docs/VALIDATION.md)。
