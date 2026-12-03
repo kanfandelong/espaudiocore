@@ -267,6 +267,20 @@ private:
                 buff_valid_ = (int16_t)(buff_valid_ + n);
             }
         }
+
+        /* 截断文件保护：ADTS 头声明的帧长大于实际剩余数据时，把不完整帧交给
+         * libhelix-aac 会让它在 DecodeNoiselessData 里死循环（bitreader 不报
+         * 越界，section/escape 循环无法收敛，100% CPU 且不返回）。这里按头部
+         * 帧长校验，不完整就当作流结束。 */
+        if (buff_valid_ >= 7) {
+            int frame_len = ((buf_[3] & 0x03) << 11) | ((int)buf_[4] << 3) |
+                            ((int)buf_[5] >> 5);
+            if (frame_len > (int)buff_valid_) {
+                AUDIO_LOGW("AAC: truncated frame (%d of %d bytes), treating as EOF",
+                           (int)buff_valid_, frame_len);
+                return false;
+            }
+        }
         return true;
     }
 
