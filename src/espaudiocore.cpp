@@ -21,6 +21,12 @@ esp_err_t espaudiocore_begin(const char *path, i2s_chan_handle_t tx, const espau
     return audio_player_start_file(path, tx, nullptr, cfg, dec_err, /*i2s_output=*/true);
 }
 
+esp_err_t espaudiocore_probe(const char *path, i2s_chan_handle_t tx,
+                             const espaudiocore_cfg_t *cfg, int *dec_err)
+{
+    return audio_player_probe_file(path, tx, cfg, dec_err);
+}
+
 esp_err_t espaudiocore_begin_rb(const char *path, RingbufHandle_t out,
                                 const espaudiocore_cfg_t *cfg, int *dec_err)
 {

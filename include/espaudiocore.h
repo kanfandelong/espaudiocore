@@ -221,6 +221,17 @@ esp_err_t espaudiocore_begin(const char *path, i2s_chan_handle_t tx, const espau
                              int *dec_err);
 
 /**
+ * @brief Parse a local file's container/metadata without starting playback.
+ *
+ * Metadata is reported synchronously through cfg->on_meta (same callback and
+ * lifetime rules as begin()). Useful for reading Title/Artist/Album/APIC
+ * before committing to playback. I2S is not started; tx is only used to
+ * construct the decoder sink and can be the normal playback handle.
+ */
+esp_err_t espaudiocore_probe(const char *path, i2s_chan_handle_t tx,
+                             const espaudiocore_cfg_t *cfg, int *dec_err);
+
+/**
  * @brief 打开本地文件，把**解码后的 PCM 写进 ringbuf**（不碰任何硬件）。
  *
  * 与 espaudiocore_begin() 的唯一区别是输出端：这里写 ringbuf，由应用处理解码后的pcm。

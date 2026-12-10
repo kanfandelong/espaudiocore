@@ -23,6 +23,10 @@
 esp_err_t audio_player_start_file(const char *path, i2s_chan_handle_t tx, void *out_rb,
                                   const espaudiocore_cfg_t *cfg, int *dec_err, bool i2s_output);
 
+/** Parse file metadata only; no decode task / no playback. */
+esp_err_t audio_player_probe_file(const char *path, i2s_chan_handle_t tx,
+                                  const espaudiocore_cfg_t *cfg, int *dec_err);
+
 /** 从 ringbuf 起播（须显式指定格式，不做探测） */
 esp_err_t audio_player_start_stream(RingbufHandle_t in, espaudiocore_format_t fmt,
                                     i2s_chan_handle_t tx, void *out_rb,
