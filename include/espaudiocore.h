@@ -35,6 +35,7 @@
 #include <stdint.h>
 
 #include "esp_err.h"
+#include "sdkconfig.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -346,6 +347,13 @@ esp_err_t espaudiocore_get_format(uint32_t *rate, uint8_t *channels, uint8_t *bi
 
 /** @brief 是否正在播放（含暂停态）。 */
 bool espaudiocore_is_running(void);
+
+/** @brief Reset/inspect the POSIX file-read timing counters (diagnostics). */
+#if defined(CONFIG_ESPAUDIOCORE_DEBUG_DIAGNOSTICS)
+void espaudiocore_reset_io_stats(void);
+void espaudiocore_get_io_stats(uint64_t *us, uint32_t *calls,
+                               uint32_t *max_us);
+#endif
 
 #ifdef __cplusplus
 }

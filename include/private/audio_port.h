@@ -57,10 +57,6 @@ void *audio_alloc_dma(size_t size);
 
 void audio_free(void *p);
 
-/** @brief 诊断：返回尝试 PSRAM+DMA 失败的次数。 */
-#if defined(CONFIG_ESPAUDIOCORE_DEBUG_DIAGNOSTICS)
-uint32_t audio_alloc_psram_dma_miss_count(void);
-#endif
 
 /* ===========================================================================
  * 错误转换

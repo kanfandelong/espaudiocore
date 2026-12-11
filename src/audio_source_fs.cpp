@@ -22,6 +22,44 @@
 #include "audio_source.h"
 #include "sdkconfig.h"
 
+#if defined(CONFIG_ESPAUDIOCORE_DEBUG_DIAGNOSTICS)
+#include "esp_timer.h"
+
+static volatile uint64_t s_io_us;
+static volatile uint32_t s_io_calls;
+static volatile uint32_t s_io_max_us;
+
+extern "C" void espaudiocore_reset_io_stats(void)
+{
+    s_io_us = 0;
+    s_io_calls = 0;
+    s_io_max_us = 0;
+}
+
+extern "C" void espaudiocore_get_io_stats(uint64_t *us, uint32_t *calls,
+                                          uint32_t *max_us)
+{
+    if (us) *us = s_io_us;
+    if (calls) *calls = s_io_calls;
+    if (max_us) *max_us = s_io_max_us;
+}
+
+static ssize_t timed_read(int fd, void *buf, size_t n)
+{
+    uint64_t t0 = esp_timer_get_time();
+    ssize_t r = ::read(fd, buf, n);
+    uint32_t dt = (uint32_t)(esp_timer_get_time() - t0);
+    s_io_us += dt;
+    s_io_calls = s_io_calls + 1;
+    if (dt > s_io_max_us) s_io_max_us = dt;
+    return r;
+}
+
+#define AUDIO_FS_READ(fd, buf, n) timed_read(fd, buf, n)
+#else
+#define AUDIO_FS_READ(fd, buf, n) ::read(fd, buf, n)
+#endif
+
 /*
  * 三种文件源模式，互斥：
  *   FS_USE_C_FILE = 1  : stdio + setvbuf（PSRAM 优先）
@@ -190,7 +228,7 @@ public:
         }
         size_t total = 0;
         while (total < want) {
-            ssize_t n = ::read(fd_, (char *)dst + total, want - total);
+            ssize_t n = AUDIO_FS_READ(fd_, (char *)dst + total, want - total);
             if (n < 0) {
                 if (errno == EINTR) {
                     continue;
@@ -267,7 +305,7 @@ public:
         }
         size_t total = 0;
         while (total < want) {
-            ssize_t n = ::read(fd_, (char *)dst + total, want - total);
+            ssize_t n = AUDIO_FS_READ(fd_, (char *)dst + total, want - total);
             if (n < 0) {
                 if (errno == EINTR) {
                     continue;

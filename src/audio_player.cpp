@@ -220,6 +220,7 @@ static void decode_task(void *arg)
                     c->seek_base_frames = c->sink->played_frames();
                     c->seek_base_ms     = target_ms;
                     c->dec->reset();
+                    c->sink->flush();
                     if (c->cfg.on_event)
                     {
                         c->cfg.on_event(c->cfg.user, ESPAUDIOCORE_EVT_SEEKED, "seeked");

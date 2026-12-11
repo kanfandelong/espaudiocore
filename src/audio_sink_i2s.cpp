@@ -15,19 +15,33 @@
 #include "audio_sink.h"
 #include "audio_types.h"
 
-#include <math.h>
 #include <new>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
 #include "driver/i2s_std.h"
+#include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
 #include "freertos/task.h"
 
 /** 每次 i2s_channel_write 的默认超时（毫秒）。上层可覆盖。 */
 #define I2S_WRITE_TIMEOUT_DEFAULT 20
+
+/* Decoder -> feeder PCM queue.  The decoder only copies into this ring and
+ * returns; a higher-priority feeder task on the same core drains it into I2S.
+ * This removes i2s_channel_write() from the decode path. */
+#define PCM_RING_BYTES (128 * 1024)
+#define PCM_FEED_CHUNK (16 * 1024)
+#define PCM_FEED_CORE  0
+#define PCM_FEED_PRIO  13
+
+extern "C" void pod_audio_note_i2s_write(size_t bytes, int timeout,
+                                          uint32_t elapsed_us)
+    __attribute__((weak));
+extern "C" void pod_audio_note_frame_gap(uint32_t gap_us)
+    __attribute__((weak));
 
 class AudioSinkI2s : public AudioSink {
 public:
@@ -40,14 +54,25 @@ public:
 
     ~AudioSinkI2s() override
     {
-        
-#if defined(CONFIG_ESPAUDIOCORE_DEBUG_DIAGNOSTICS)
-        stat_dump();
-        if (dump_) {
-            fclose(dump_);
-            dump_ = nullptr;
+        feeder_stop_ = true;
+        if (feeder_) {
+            for (int i = 0; i < 50 && !feeder_done_; i++) {
+                vTaskDelay(pdMS_TO_TICKS(10));
+            }
+            if (!feeder_done_) {
+                vTaskDelete(feeder_);
+            }
+            feeder_ = nullptr;
         }
-#endif
+        if (pcm_ring_) {
+            if (pcm_ring_with_caps_) {
+                vRingbufferDeleteWithCaps(pcm_ring_);
+            } else {
+                vRingbufferDelete(pcm_ring_);
+            }
+            pcm_ring_ = nullptr;
+        }
+
 
         if (lock_) {
             vSemaphoreDelete(lock_);
@@ -67,16 +92,6 @@ public:
             return false;
         }
         
-#if defined(CONFIG_ESPAUDIOCORE_DEBUG_DIAGNOSTICS)
-        /* 诊断 dump：把真实送去 I2S 的字节落盘，用电脑端工具精确比对。
-         * 统计数字已经不足以定位，必须看原始样本。 */
-        if (!dump_) {
-            dump_ = fopen("/sdcard/i2s_dump.pcm", "wb");
-            if (dump_) {
-                AUDIO_LOGW("diagnostic dump enabled -> /sdcard/i2s_dump.pcm");
-            }
-        }
-#endif
 
         /* 转换缓冲放堆/PSRAM，不放在对象里：三块合计几十 KB，
          * 放对象内会让每次 new AudioSinkI2s 都吃掉一大块堆。 */
@@ -118,6 +133,30 @@ public:
                        (unsigned)cur_rate, (unsigned)cur_channels, (unsigned)cur_hw_bits);
         } else {
             AUDIO_LOGW("i2s_channel_get_info failed; will reconfigure on first set_rate/set_format");
+        }
+
+        if (!pcm_ring_) {
+            pcm_ring_ = xRingbufferCreateWithCaps(PCM_RING_BYTES,
+                                                  RINGBUF_TYPE_BYTEBUF,
+                                                  MALLOC_CAP_SPIRAM);
+            pcm_ring_with_caps_ = pcm_ring_ != nullptr;
+            if (!pcm_ring_) {
+                pcm_ring_ = xRingbufferCreate(PCM_RING_BYTES / 2,
+                                              RINGBUF_TYPE_BYTEBUF);
+            }
+            if (!pcm_ring_) {
+                AUDIO_LOGE("no memory for PCM ring");
+                return false;
+            }
+        }
+        if (!feeder_) {
+            BaseType_t ok = xTaskCreatePinnedToCore(feeder_task, "i2s_feed",
+                                                    4096, this, PCM_FEED_PRIO,
+                                                    &feeder_, PCM_FEED_CORE);
+            if (ok != pdPASS) {
+                AUDIO_LOGE("failed to create I2S feeder task");
+                return false;
+            }
         }
         return true;
     }
@@ -164,6 +203,12 @@ public:
         if (!tx_ || !pcm || pairs == 0 || !buf_a_) {
             return AUDIO_OK;
         }
+        int64_t frame_start_us = esp_timer_get_time();
+        if (last_frame_end_us_ && frame_start_us > last_frame_end_us_ &&
+            pod_audio_note_frame_gap) {
+            pod_audio_note_frame_gap(
+                (uint32_t)(frame_start_us - last_frame_end_us_));
+        }
         const uint8_t ob = target_bits_ ? target_bits_ : (cur_bits ? cur_bits : 32);
         const uint8_t sb = src_bits ? src_bits : 16;
         /* 有效位深比输出位宽窄时，需要右移收窄；否则保持精度 */
@@ -181,15 +226,6 @@ public:
         /* FFT / 波形旁路：在音量缩放之前交出本批原始 PCM（零拷贝） */
         tap_pcm(pcm, pairs, sb);
 
-        /* 一次性诊断：确认 int32 域收到的数据形状与数值范围 */
-        static bool diag_done = false;
-        if (!diag_done) {
-            diag_done = true;
-            AUDIO_LOGI("write_i32#1: %u pairs, src_bits=%u, target=%u-bit, unity=%d | "
-                       "pcm[0..3]=%ld,%ld,%ld,%ld",
-                       (unsigned)pairs, (unsigned)sb, (unsigned)ob, unity ? 1 : 0,
-                       (long)pcm[0], (long)pcm[1], (long)pcm[2], (long)pcm[3]);
-        }
         size_t done = 0;
 
         while (done < total) {
@@ -213,7 +249,7 @@ public:
                     }
                     o32[i] = (int32_t)v;
                 }
-                int rc = raw_write(o32, n * sizeof(int32_t), timeout_ms);
+                int rc = enqueue_pcm(o32, n * sizeof(int32_t), timeout_ms);
                 if (rc != AUDIO_OK) {
                     return rc;
                 }
@@ -236,7 +272,7 @@ public:
                 if (nb == 0) {
                     return AUDIO_ERR_IO;
                 }
-                int rc = raw_write(buf_b_, nb, timeout_ms);
+                int rc = enqueue_pcm(buf_b_, nb, timeout_ms);
                 if (rc != AUDIO_OK) {
                     return rc;
                 }
@@ -246,6 +282,7 @@ public:
 
         account_write(pairs * (size_t)(cur_channels ? cur_channels : 2) * (sb / 8), sb);
         (void)rshift;
+        last_frame_end_us_ = esp_timer_get_time();
         return AUDIO_OK;
     }
 
@@ -328,7 +365,7 @@ public:
                 }
             }
 
-            int rc = raw_write(o32, n * (size_t)(ob / 8), timeout_ms);
+            int rc = enqueue_pcm(o32, n * (size_t)(ob / 8), timeout_ms);
             if (rc != AUDIO_OK) {
                 return rc;
             }
@@ -338,6 +375,45 @@ public:
         account_write(bytes, sb);
         (void)ch;
         return AUDIO_OK;
+    }
+
+    int enqueue_pcm(const void *data, size_t bytes, uint32_t timeout_ms)
+    {
+        if (!pcm_ring_) {
+            return raw_write(data, bytes, timeout_ms);
+        }
+        const uint8_t *p = (const uint8_t *)data;
+        size_t left = bytes;
+        uint32_t wait_ms = timeout_ms ? timeout_ms : 20;
+        while (left > 0) {
+            if (stop_flag_ && *stop_flag_) {
+                return AUDIO_ERR_NOT_SUPPORTED;
+            }
+            if (xRingbufferSend(pcm_ring_, p, left,
+                                pdMS_TO_TICKS(wait_ms)) == pdTRUE) {
+                return AUDIO_OK;
+            }
+            /* Ring full: feeder is draining it.  Keep waiting so the decoder
+             * only blocks when the PCM queue itself is full. */
+        }
+        return AUDIO_OK;
+    }
+
+    static void feeder_task(void *arg)
+    {
+        AudioSinkI2s *self = static_cast<AudioSinkI2s *>(arg);
+        for (;;) {
+            if (self->feeder_stop_) break;
+            size_t size = 0;
+            void *item = xRingbufferReceiveUpTo(self->pcm_ring_, &size,
+                                                pdMS_TO_TICKS(50),
+                                                PCM_FEED_CHUNK);
+            if (!item) continue;
+            self->raw_write(item, size, 0);
+            vRingbufferReturnItem(self->pcm_ring_, item);
+        }
+        self->feeder_done_ = true;
+        vTaskDelete(NULL);
     }
 
     /**
@@ -364,7 +440,13 @@ public:
                 return AUDIO_ERR_NOT_SUPPORTED;
             }
             size_t written = 0;
+            uint64_t t0 = esp_timer_get_time();
             esp_err_t err = i2s_channel_write(tx_, p, left, &written, tmo);
+            uint32_t elapsed_us = (uint32_t)(esp_timer_get_time() - t0);
+            if (pod_audio_note_i2s_write) {
+                pod_audio_note_i2s_write(written, err == ESP_ERR_TIMEOUT,
+                                         elapsed_us);
+            }
             if (err == ESP_OK && written > 0) {
                 p += written;
                 left -= written;
@@ -435,10 +517,6 @@ public:
             return AUDIO_ERR_INVALID_ARG;
         }
         
-#if defined(CONFIG_ESPAUDIOCORE_DEBUG_DIAGNOSTICS)
-        /* 新格式开始：先把上一段的形状统计打出来（每个文件一条，不刷屏） */
-        stat_dump();
-#endif
 
         /* 硬件槽宽在强制目标位宽时使用目标位宽，否则跟随源位宽。
          * 注意 cur_bits 记录的是**源**位宽（解码器输出），这样才能在 write()
@@ -514,8 +592,15 @@ public:
 
     int flush() override
     {
-        /* 停写即可：auto_clear_after_cb 打开时 DMA 空后 I2S 自动发零，
-         * 不会卡在最后一个电平上产生爆音。 */
+        /* Drop queued PCM on seek/stop; the feeder keeps its current chunk. */
+        if (pcm_ring_) {
+            for (;;) {
+                size_t size = 0;
+                void *item = xRingbufferReceive(pcm_ring_, &size, 0);
+                if (!item) break;
+                vRingbufferReturnItem(pcm_ring_, item);
+            }
+        }
         return AUDIO_OK;
     }
 
@@ -560,59 +645,6 @@ private:
         pcm_cb_(pcm_user_, &info);
     }
 
-#if defined(CONFIG_ESPAUDIOCORE_DEBUG_DIAGNOSTICS)
-    /**
-     * @brief 输出"送去 I2S 的字节"的形状统计。
-     *
-     * 用途：当听感异常（炸音/破音）时，用客观数字区分两类病因——
-     *   - 有削顶 / RMS 顶到 0 dBFS 附近 => 数字增益或移位环节放大了样本；
-     *   - 峰值远低于满量程且无削顶     => 数据没问题，问题在时钟/对齐/DAC。
-     * 统计覆盖全部已写入样本，因此在每次格式变化与析构时各输出一次。
-     */
-    void stat_dump()
-    {
-        if (stat_n_ == 0) {
-            return;
-        }
-        /* 注意单位：stat_rms_acc_ 累加的是 (v^2)>>16，其均值即 (v/2^8)^2。
-         * dBFS 基准用 2^23（= 满量程 2^31 除以 2^8）。 */
-        int64_t peak_db100 = 0;
-        if (stat_peak_ > 0) {
-            peak_db100 = (int64_t)(2000.0 * log10((double)stat_peak_ / (double)FT_FULL));
-        }
-        uint64_t mean_sq = stat_rms_acc_ / stat_n_;
-        int64_t rms_db100 = -99999;
-        if (mean_sq > 0) {
-            rms_db100 = (int64_t)(2000.0 * log10((double)mean_sq / 8388608.0 / 256.0));
-        }
-        AUDIO_LOGI("I2S data stats: n=%llu peak=%lld (%.2f dBFS) rms=%.2f dBFS clipped=%llu",
-                   (unsigned long long)stat_n_, (long long)stat_peak_,
-                   (double)peak_db100 / 100.0, (double)rms_db100 / 100.0,
-                   (unsigned long long)stat_clip_);
-        AUDIO_LOGI("I2S data range: min=%lld max=%lld (full scale +-%lld)",
-                   (long long)stat_min_neg_, (long long)stat_max_pos_, (long long)FT_FULL);
-        AUDIO_LOGI("I2S amplitude histogram (each bucket = 10%% of full scale):");
-        for (int i = 0; i < 10; i++) {
-            uint64_t pct10 = (stat_n_ ? (stat_hist_[i] * 1000ULL / stat_n_) : 0);
-            AUDIO_LOGI("   [%d%%-%d%%] %8llu  (%llu.%llu%%)", i * 10, (i + 1) * 10,
-                       (unsigned long long)stat_hist_[i], (unsigned long long)(pct10 / 10),
-                       (unsigned long long)(pct10 % 10));
-        }
-        if (stat_clip_ > 0) {
-            AUDIO_LOGW("  -> %llu samples at/over full scale: 数据层面存在削波",
-                       (unsigned long long)stat_clip_);
-        } else {
-            AUDIO_LOGI("  -> no clipping: 数据层面干净，若仍炸音则问题在时钟/对齐/DAC");
-        }
-        stat_peak_ = 0;
-        stat_rms_acc_ = 0;
-        stat_n_ = 0;
-        stat_clip_ = 0;
-        stat_max_pos_ = 0;
-        stat_min_neg_ = 0;
-        memset(stat_hist_, 0, sizeof(stat_hist_));
-    }
-#endif
 
     i2s_chan_handle_t      tx_ = nullptr;
     SemaphoreHandle_t      lock_ = nullptr;
@@ -621,6 +653,12 @@ private:
     uint8_t                cur_src_bits = 0;  /**< 当前源位宽 */
     uint8_t                cur_hw_bits = 0;   /**< 当前硬件槽宽 */
     const volatile bool   *stop_flag_ = nullptr;
+    int64_t                last_frame_end_us_ = 0;
+    RingbufHandle_t        pcm_ring_ = nullptr;
+    TaskHandle_t           feeder_ = nullptr;
+    volatile bool          feeder_stop_ = false;
+    volatile bool          feeder_done_ = false;
+    bool                   pcm_ring_with_caps_ = false;
 
     espaudiocore_pcm_cb_t  pcm_cb_ = nullptr; /**< FFT / 波形旁路回调 */
     void                  *pcm_user_ = nullptr; /**< 旁路回调 user 指针 */
@@ -628,29 +666,7 @@ private:
     /** 一轮写能处理的样本数上限；三块缓冲都按它分配 */
     static const size_t CONV_SAMPLES = 8192;
 
-    /** 32-bit 满量程（int32 范围内） */
-    static const int64_t FT_FULL = 2147483647LL;
-
     
-#if defined(CONFIG_ESPAUDIOCORE_DEBUG_DIAGNOSTICS)
-    /* 送去 I2S 的字节形状统计（每个格式重置一次，用于客观判断削波） */
-    int64_t  stat_peak_ = 0;
-    uint64_t stat_rms_acc_ = 0;
-    uint64_t stat_n_ = 0;
-    uint64_t stat_clip_ = 0;
-    int      stat_probe_ = 0;
-    uint64_t stat_write_calls_ = 0; /**< write() 调用次数，用于周期采样 */
-
-    /** 每多少次 write 采样一次（文件头是静音段，必须采到中段） */
-    static const uint64_t PROBE_INTERVAL = 400;
-    static const int      PROBE_MAX = 6;
-    int64_t  stat_max_pos_ = 0;  /**< 最大正样本 */
-    int64_t  stat_min_neg_ = 0;  /**< 最小负样本 */
-    uint64_t stat_hist_[10] = {}; /**< 幅度分布：每 10% 满量程一桶 */
-
-    FILE    *dump_ = nullptr;    /**< 诊断 dump 文件 */
-    int      dump_n_ = 0;
-#endif
 
     int32_t *buf_a_ = nullptr; /**< 音量路径的 packed 32-bit 中间缓冲 */
     uint8_t *buf_b_ = nullptr; /**< 位宽转换输出缓冲（字节寻址，兼容 24-bit） */
