@@ -200,7 +200,7 @@ public:
     int write_i32(const int32_t *pcm, size_t pairs, uint8_t src_bits,
                   uint32_t timeout_ms) override
     {
-        if (!tx_ || !pcm || pairs == 0 || !buf_a_) {
+        if (!tx_ || !pcm || pairs == 0 || !pcm_ring_) {
             return AUDIO_OK;
         }
         int64_t frame_start_us = esp_timer_get_time();
@@ -209,25 +209,33 @@ public:
             pod_audio_note_frame_gap(
                 (uint32_t)(frame_start_us - last_frame_end_us_));
         }
+        ring_src_bits_ = src_bits ? src_bits : 16;
+        ring_channels_ = cur_channels ? cur_channels : 2;
+        int rc = enqueue_pcm(pcm, pairs * 2 * sizeof(int32_t), timeout_ms);
+        last_frame_end_us_ = esp_timer_get_time();
+        return rc;
+    }
+
+    int convert_write_i32(const int32_t *pcm, size_t pairs, uint8_t src_bits,
+                          uint32_t timeout_ms)
+    {
+        if (!tx_ || !pcm || pairs == 0 || !buf_a_) {
+            return AUDIO_OK;
+        }
         const uint8_t ob = target_bits_ ? target_bits_ : (cur_bits ? cur_bits : 32);
         const uint8_t sb = src_bits ? src_bits : 16;
-        /* 有效位深比输出位宽窄时，需要右移收窄；否则保持精度 */
         int rshift = 0;
         if (ob < sb) {
             rshift = (int)sb - (int)ob;
         } else if (ob == 16 && sb == 16) {
-            rshift = 0; /* int32 已是 <<16，写 16-bit 时下面按 ob 截取 */
+            rshift = 0;
         }
 
         const bool unity = gain_is_unity();
         const uint32_t g = gain_q16();
-        const size_t total = pairs * 2; /* 采样点总数 */
-
-        /* FFT / 波形旁路：在音量缩放之前交出本批原始 PCM（零拷贝） */
-        tap_pcm(pcm, pairs, sb);
+        const size_t total = pairs * 2;
 
         size_t done = 0;
-
         while (done < total) {
             size_t n = total - done;
             if (n > CONV_SAMPLES) {
@@ -235,7 +243,6 @@ public:
             }
 
             if (ob >= 32) {
-                /* 32-bit 输出：直接缩放后写 int32 */
                 int32_t *o32 = (int32_t *)buf_a_;
                 for (size_t i = 0; i < n; i++) {
                     int64_t v = pcm[done + i];
@@ -249,12 +256,11 @@ public:
                     }
                     o32[i] = (int32_t)v;
                 }
-                int rc = enqueue_pcm(o32, n * sizeof(int32_t), timeout_ms);
+                int rc = raw_write(o32, n * sizeof(int32_t), timeout_ms);
                 if (rc != AUDIO_OK) {
                     return rc;
                 }
             } else {
-                /* 16/24-bit 输出：先缩放到 int32，再收窄到目标位宽 */
                 int32_t *o32 = (int32_t *)buf_a_;
                 for (size_t i = 0; i < n; i++) {
                     int64_t v = pcm[done + i];
@@ -272,7 +278,7 @@ public:
                 if (nb == 0) {
                     return AUDIO_ERR_IO;
                 }
-                int rc = enqueue_pcm(buf_b_, nb, timeout_ms);
+                int rc = raw_write(buf_b_, nb, timeout_ms);
                 if (rc != AUDIO_OK) {
                     return rc;
                 }
@@ -282,7 +288,6 @@ public:
 
         account_write(pairs * (size_t)(cur_channels ? cur_channels : 2) * (sb / 8), sb);
         (void)rshift;
-        last_frame_end_us_ = esp_timer_get_time();
         return AUDIO_OK;
     }
 
@@ -302,18 +307,25 @@ public:
      */
     int write(const void *frames, size_t bytes, uint32_t timeout_ms) override
     {
+        if (!tx_ || bytes == 0) {
+            return AUDIO_OK;
+        }
+        const uint8_t sb = cur_bits ? cur_bits : 16;
+        const uint8_t ch = cur_channels ? cur_channels : 2;
+        return convert_write(frames, bytes, sb, ch, timeout_ms);
+    }
+
+    int convert_write(const void *frames, size_t bytes, uint8_t sb, uint8_t ch,
+                      uint32_t timeout_ms)
+    {
         if (!tx_ || bytes == 0 || !buf_a_) {
             return AUDIO_OK;
         }
-
-        const uint8_t sb = cur_bits ? cur_bits : 16;
         const uint8_t ob = target_bits_ ? target_bits_ : sb;
-        const uint8_t ch = cur_channels ? cur_channels : 2;
-        const size_t nsamp = bytes / (sb / 8); /* 交错采样点总数 */
+        const size_t nsamp = bytes / (sb / 8);
         if (nsamp == 0) {
             return AUDIO_OK;
         }
-        /* 超过一块容量就分多次写，保证不截断（否则会丢音频） */
         size_t done_samples = 0;
         while (done_samples < nsamp) {
             size_t n = nsamp - done_samples;
@@ -334,7 +346,6 @@ public:
             const uint32_t g = gain_q16();
 
             if (sb != 16) {
-                /* 24/32-bit 源：值已在 int32 的高位，直接使用 */
                 for (size_t i = 0; i < n; i++) {
                     int32_t v = s32[i];
                     if (!unity) {
@@ -349,7 +360,6 @@ public:
                     o32[i] = (ob < 32) ? (v >> (32 - ob)) : v;
                 }
             } else {
-                /* 16-bit 源：左移 16 位对齐到 int32 高位（旧库同款） */
                 for (size_t i = 0; i < n; i++) {
                     int32_t v = (int32_t)s16[i] << 16;
                     if (!unity) {
@@ -365,7 +375,7 @@ public:
                 }
             }
 
-            int rc = enqueue_pcm(o32, n * (size_t)(ob / 8), timeout_ms);
+            int rc = raw_write(o32, n * (size_t)(ob / 8), timeout_ms);
             if (rc != AUDIO_OK) {
                 return rc;
             }
@@ -409,7 +419,26 @@ public:
                                                 pdMS_TO_TICKS(50),
                                                 PCM_FEED_CHUNK);
             if (!item) continue;
-            self->raw_write(item, size, 0);
+            const uint8_t sb = self->ring_src_bits_;
+            const uint8_t ch = self->ring_channels_ ? self->ring_channels_ : 2;
+            const size_t sample_bytes = sizeof(int32_t);
+            const size_t frame_bytes = sample_bytes * (size_t)ch;
+            const size_t chunk = frame_bytes * 256;
+            size_t off = 0;
+            while (off < size) {
+                size_t n = size - off;
+                if (n > chunk) n = chunk;
+                size_t frames = frame_bytes ? (n / frame_bytes) : 0;
+                if (frames == 0) break;
+                const int32_t *src =
+                    (const int32_t *)((const uint8_t *)item + off);
+                /* Pre-gain tap: the ring stores raw decoder PCM. */
+                if (self->pcm_cb_) {
+                    self->tap_pcm(src, frames, sb);
+                }
+                self->convert_write_i32(src, frames, sb, 0);
+                off += frames * frame_bytes;
+            }
             vRingbufferReturnItem(self->pcm_ring_, item);
         }
         self->feeder_done_ = true;
@@ -659,6 +688,8 @@ private:
     volatile bool          feeder_stop_ = false;
     volatile bool          feeder_done_ = false;
     bool                   pcm_ring_with_caps_ = false;
+    uint8_t                ring_src_bits_ = 16;
+    uint8_t                ring_channels_ = 2;
 
     espaudiocore_pcm_cb_t  pcm_cb_ = nullptr; /**< FFT / 波形旁路回调 */
     void                  *pcm_user_ = nullptr; /**< 旁路回调 user 指针 */
